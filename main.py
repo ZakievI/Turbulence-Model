@@ -1,27 +1,39 @@
-import deepxde as dde
+import deepxde as dde 
 import numpy as np
+import torch
 import matplotlib.pyplot as plt
 from geometry.init_geom import  init_geom
 
 # Параметры задачи
-L = 10.0  # Длина канала
+L = 1.0  # Длина канала
 H = 1.0   # Высота канала
-Re = 5000 # Число Рейнольдса
+Re = 7000 # Число Рейнольдса
 iterations = 10000 # Число итераций 
 num_domain=1000 # Число точек в области 
-num_boundary=200 # Число точек на границе
+num_boundary=200 # Число точек на границе  
 
 # Создание геометрии
 geom, geomtime = init_geom(H, L, 0.5)
 
-def navier_stokes_2d(x, y):
+def model_Spalarta_Almarasa(x, y):
     """
-    Система уравнений Навье-Стокса для 2D течения
-    y = [u, v, p] где:
-    u - скорость по x, v - скорость по y, p - давление
+    Модель Спаларта-Алмараса для 2D течения
+    y = [u, v, p, nu_tilde] где:
+    u - скорость по x, v - скорость по y, p - давление, nu_tilde - турбулентная кинематическая вязкость
     """
-    u, v, p = y[:, 0:1], y[:, 1:2], y[:, 2:3]
+    u, v, p, nu_tilde = y[:, 0:1], y[:, 1:2], y[:, 2:3], y[:, 3:4]
+
+    # Константы модели
+    sigma = 2/3
+    cb1 = 0.1355
+    cb2 = 0.622
+    cw1 = 3.0  # Упрощенная константа
     
+    # Вязкости
+    nu_molecular = 1/Re
+    nu_t = torch.nn.functional.relu(nu_tilde)  # Турбулентная вязкость (неотрицательная)
+    nu_total = nu_molecular + nu_t
+
     # Производные скорости
     u_x = dde.grad.jacobian(y, x, i=0, j=0)
     u_y = dde.grad.jacobian(y, x, i=0, j=1)
@@ -36,19 +48,34 @@ def navier_stokes_2d(x, y):
     # Производные давления
     p_x = dde.grad.jacobian(y, x, i=2, j=0)
     p_y = dde.grad.jacobian(y, x, i=2, j=1)
-    
-    # Уравнение неразрывности
-    continuity = u_x + v_y
-    
-    # Уравнения движения
-    momentum_x = u * u_x + v * u_y + p_x - (1/Re) * (u_xx + u_yy)
-    momentum_y = u * v_x + v * v_y + p_y - (1/Re) * (v_xx + v_yy)
-    
-    return [continuity, momentum_x, momentum_y]
 
-# Граничны
+    # Производные nu_tilde
+    nu_tilde_x = dde.grad.jacobian(y, x, i=3, j=0)
+    nu_tilde_y = dde.grad.jacobian(y, x, i=3, j=1)
+    nu_tilde_xx = dde.grad.hessian(y, x, component=3, i=0, j=0)
+    nu_tilde_yy = dde.grad.hessian(y, x, component=3, i=1, j=1)
+
+    # Скорость деформации
+    S = torch.sqrt(u_x**2 + v_y**2 + 0.5*(u_y + v_x)**2 + 1e-8)
+    
+    # Уравнение Спаларта-Аллмараса (упрощенное)
+    convection = u * nu_tilde_x + v * nu_tilde_y
+    diffusion = (1/sigma) * (nu_tilde_xx + nu_tilde_yy)
+    production = cb1 * S * nu_tilde
+    destruction = cw1 * (nu_tilde**2) / 0.1**2  # Упрощенная диссипация
+    
+    sa_equation = convection - diffusion - production + destruction
+    
+    # Уравнения Навье-Стокса
+    continuity = u_x + v_y
+    momentum_x = u * u_x + v * u_y + p_x - nu_total * (u_xx + u_yy)
+    momentum_y = u * v_x + v * v_y + p_y - nu_total * (v_xx + v_yy)
+    
+    return [continuity, momentum_x, momentum_y, sa_equation]
+
+# Граничные условия
 def boundary_wall(x, on_boundary):
-    return on_boundary and (np.isclose(x[1], -H/2) or np.isclose(x[1], H/2))
+    return on_boundary and (np.isclose(x[1], 0) or np.isclose(x[1], H))
 
 def boundary_inlet(x, on_boundary):
     return on_boundary and np.isclose(x[0], 0)
@@ -63,9 +90,12 @@ def func_wall_u(x):
 def func_wall_v(x):
     return np.zeros((len(x), 1))
 
+def func_wall_nu_tilde(x):
+        return np.zeros((len(x), 1))
+
 def func_inlet_u(x):
     y = x[:, 1:2]
-    u = 1.5 * (1 - (2*y/H)**2)  # Параболический профиль
+    u = 1.5 * (1 - ((2*y-H)/H)**2)  # Параболический профиль
     return u
 
 def func_inlet_v(x):
@@ -74,18 +104,45 @@ def func_inlet_v(x):
 def func_inlet_p(x):
     return np.zeros((len(x), 1))
 
+def func_inlet_nu_tilde(x):
+    return 0.01 * np.ones((len(x), 1))
+
 def func_outlet_p(x):
     return np.zeros((len(x), 1))
 
+
 # Граничные условия для каждой компоненты
-bc_wall_u = dde.icbc.DirichletBC(geomtime, func_wall_u, boundary_wall, component=0)
-bc_wall_v = dde.icbc.DirichletBC(geomtime, func_wall_v, boundary_wall, component=1)
+bc_wall_u = dde.icbc.DirichletBC(geom, func_wall_u, boundary_wall, component=0)
+bc_wall_v = dde.icbc.DirichletBC(geom, func_wall_v, boundary_wall, component=1)
+bc_wall_nu = dde.icbc.DirichletBC(geom, func_wall_nu_tilde, boundary_wall, component=3)
 
-bc_inlet_u = dde.icbc.DirichletBC(geomtime, func_inlet_u, boundary_inlet, component=0)
-bc_inlet_v = dde.icbc.DirichletBC(geomtime, func_inlet_v, boundary_inlet, component=1)
-bc_inlet_p = dde.icbc.DirichletBC(geomtime, func_inlet_p, boundary_inlet, component=2)
+bc_inlet_u = dde.icbc.DirichletBC(geom, func_inlet_u, boundary_inlet, component=0)
+bc_inlet_v = dde.icbc.DirichletBC(geom, func_inlet_v, boundary_inlet, component=1)
+bc_inlet_p = dde.icbc.DirichletBC(geom, func_inlet_p, boundary_inlet, component=2)
+bc_inlet_nu = dde.icbc.DirichletBC(geom, func_inlet_nu_tilde, boundary_inlet, component=3)
 
-bc_outlet_p = dde.icbc.DirichletBC(geomtime, func_outlet_p, boundary_outlet, component=2)
+bc_outlet_p = dde.icbc.DirichletBC(geom, func_outlet_p, boundary_outlet, component=2)
+
+def output_transform(x, y):
+    u = y[:, 0:1]
+    v = y[:, 1:2]
+    p = y[:, 2:3]
+    nu_tilde = y[:, 3:4]
+    
+    y_coord = x[:, 1:2]  # y ∈ [0,1]
+    x_coord = x[:, 0:1]
+    
+    u_t = u * y_coord * (H - y_coord) / (H/2)**2   # satisfies u=0 at y=0, y=H
+    
+    v_t = v * y_coord * x_coord * (H - y_coord) * (L - x_coord) / (H/2)**2 / (L/2)**2 # satisfies v=0 at walls
+
+
+    nu_tilde_t = nu_tilde * y_coord/L
+
+    p_linear = 1.0 - x_coord / L
+    p_t = p_linear + p * x_coord * (L - x_coord) / (L/2)**2
+
+    return dde.backend.concat([u_t, v_t, p_t, nu_tilde_t], axis=1)
 
 # начальные условия
 def func_ic_u(x):
@@ -101,30 +158,26 @@ def func_ic_p(x):
 def on_initial(x, on_initial):
     return on_initial
 
-ic_u = dde.icbc.IC(geomtime, func_ic_u, on_initial, component=0)
-ic_v = dde.icbc.IC(geomtime, func_ic_v, on_initial, component=1)
-ic_p = dde.icbc.IC(geomtime, func_ic_p, on_initial, component=2)
-
 # Создание нейросети
 def create_pinn_network():
-    net = dde.nn.FNN([3] + [100] * 6 + [3], "tanh", "Glorot normal")
+    net = dde.nn.FNN([2] + [128] * 8 + [4], "tanh", "Glorot normal")
+    net.apply_output_transform(output_transform)
     return net
 
 def solve_turbulent_flow():
-    pde = navier_stokes_2d
+    pde = model_Spalarta_Almarasa
     
-    data = dde.data.TimePDE(
-        geomtime,
+    data = dde.data.PDE(
+        geom,
         pde,
         [
-            bc_wall_u, bc_wall_v,     # Граничные условия на стенках
-            bc_inlet_u, bc_inlet_v, bc_inlet_p,  # Граничные условия на входе
-            bc_outlet_p,              # Граничное условие на выходе
-            ic_u, ic_v, ic_p          # Начальные условия для каждой компоненты
+            bc_wall_u, bc_wall_v, bc_wall_nu,
+            bc_inlet_u, bc_inlet_v, bc_inlet_p, bc_inlet_nu,
+            bc_outlet_p
+        
         ],
         num_domain=num_domain,
         num_boundary=num_boundary,
-        num_initial=100,
         num_test=500
     )
     
@@ -148,14 +201,13 @@ model, losshistory, train_state = solve_turbulent_flow()
 def plot_results(model):
 
     x = np.linspace(0, L, 100)
-    y = np.linspace(-H/2, H/2, 50)
-    t = 1.0 
+    y = np.linspace(0, H, 50)
     
     X, Y = np.meshgrid(x, y)
     points = np.vstack([X.flatten(), Y.flatten()]).T
-    points_with_time = np.hstack([points, t * np.ones((points.shape[0], 1))])
+    # points_with_time = np.hstack([points, t * np.ones((points.shape[0], 1))])
 
-    prediction = model.predict(points_with_time)
+    prediction = model.predict(points)
     u_pred = prediction[:, 0].reshape(X.shape)
     v_pred = prediction[:, 1].reshape(X.shape)
     p_pred = prediction[:, 2].reshape(X.shape)

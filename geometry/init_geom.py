@@ -11,7 +11,7 @@ def init_geom(H, L, t)->list:
         [geom, geom for time]
 
     """
-    geom = dde.geometry.Rectangle([0, -H/2], [L, H/2])
+    geom = dde.geometry.Rectangle([0, 0], [L, H])
     timedomain = dde.geometry.TimeDomain(0, t)
     geomtime = dde.geometry.GeometryXTime(geom, timedomain)
     return geom , geomtime

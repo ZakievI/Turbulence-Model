@@ -41,9 +41,8 @@ python main.py
 3) p(x,y) - Давление
 
 
-- **1000 итераций**: ![alt text](other/1000.png)
-- **2000 итераций**: ![alt text](other/2000.png)
-- **5000 итераций**: ![alt text](other/5000.png)
 - **10000 итераций**: ![alt text](other/10000.png)
 
-- **Кривая ошибки от количества итераций** ![alt text](other/Figure_1.png)
+- **Кривая ошибки от количества итераций** ![alt text](other/error_1.png)
+![alt text](other/error_2.png)
+![alt text](other/error_3.png)
