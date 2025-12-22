@@ -3,14 +3,15 @@ import numpy as np
 import torch
 import matplotlib.pyplot as plt
 from geometry.init_geom import  init_geom
+import math
 
 # Параметры задачи
 L = 1.0  # Длина канала
 H = 1.0   # Высота канала
-Re = 7000 # Число Рейнольдса
-iterations = 10000 # Число итераций 
-num_domain=1000 # Число точек в области 
-num_boundary=200 # Число точек на границе  
+Re = 5000 # Число Рейнольдса
+iterations = 5000 # Число итераций 
+num_domain=10000 # Число точек в области 
+num_boundary=1000 # Число точек на границе  
 
 # Создание геометрии
 geom, geomtime = init_geom(H, L, 0.5)
@@ -22,17 +23,23 @@ def model_Spalarta_Almarasa(x, y):
     u - скорость по x, v - скорость по y, p - давление, nu_tilde - турбулентная кинематическая вязкость
     """
     u, v, p, nu_tilde = y[:, 0:1], y[:, 1:2], y[:, 2:3], y[:, 3:4]
-
+    
     # Константы модели
-    sigma = 2/3
     cb1 = 0.1355
+    sigma = 2.0/3.0
+    cnu1 = 7.1
     cb2 = 0.622
-    cw1 = 3.0  # Упрощенная константа
+    kappa = 0.42
+    cw1 = cb1/kappa**2+(1+cb2)/sigma
+    cw2 = 0.3
+    cw3 = 2.0
     
     # Вязкости
-    nu_molecular = 1/Re
-    nu_t = torch.nn.functional.relu(nu_tilde)  # Турбулентная вязкость (неотрицательная)
-    nu_total = nu_molecular + nu_t
+    nu = 1/Re
+    chi = nu_tilde / nu + 1e-8
+    chi3 = chi ** 3
+    fv1 = chi3 / (chi3 + cnu1 ** 3)
+    nu_t = nu_tilde * fv1  # Турбулентная вязкость (неотрицательная)
 
     # Производные скорости
     u_x = dde.grad.jacobian(y, x, i=0, j=0)
@@ -52,24 +59,52 @@ def model_Spalarta_Almarasa(x, y):
     # Производные nu_tilde
     nu_tilde_x = dde.grad.jacobian(y, x, i=3, j=0)
     nu_tilde_y = dde.grad.jacobian(y, x, i=3, j=1)
-    nu_tilde_xx = dde.grad.hessian(y, x, component=3, i=0, j=0)
-    nu_tilde_yy = dde.grad.hessian(y, x, component=3, i=1, j=1)
+
+    # Коэффициент (ν + ν_t)/σ
+    coeff = (nu + nu_tilde) / sigma
+
+    # Диффузионный поток: (ν + ν_t)/σ * ∇ν_t
+    flux_x = coeff * nu_tilde_x
+    flux_y = coeff * nu_tilde_y
+
+    # Дивергенция потока: ∇·(flux)
+    flux_x_x = dde.grad.jacobian(flux_x, x, j=0)  # ∂/∂x(flux_x)
+    flux_y_y = dde.grad.jacobian(flux_y, x, j=1)  # ∂/∂y(flux_y)
 
     # Скорость деформации
-    S = torch.sqrt(u_x**2 + v_y**2 + 0.5*(u_y + v_x)**2 + 1e-8)
+    Omega_12 = 0.5 * (u_y - v_x)
+    # Формула S = sqrt(2 * Omega_ij * Omega_ij)
+    # Для 2D: 2 * (Omega_12^2 + Omega_21^2) = {Omega_21 = -Omega_12} = 2 * (2 * Omega_12^2) = 4 * Omega_12^2
+    # S = sqrt(4 * Omega_12^2) = 2 * |Omega_12|
+    S = 2 * torch.abs(Omega_12)
     
-    # Уравнение Спаларта-Аллмараса (упрощенное)
+     
+    y_coord = x[:, 1:2]
+    d1 = torch.abs(y_coord)  # Расстояние до нижней стенки
+    d2 = torch.abs(H - y_coord)  # Расстояние до верхней стенки
+    d = torch.min(d1, d2)         # Минимальное расстояние до стенки
+    
+    epsilon = 1e-3
+    d_safe = torch.max(d, torch.tensor(epsilon))
+    fv2 = 1 - chi/(1 + chi * fv1)
+    S_tilde = S + nu/(kappa * d_safe)**2 * fv2
+    r = nu_tilde/(S_tilde * kappa**2 * d_safe**2)
+    g = r + cw2 * (r**6 - r)
+    fw1 = g * ((1+cw3**6)/(g + cw3**6))**(1/6)
+
+    # Уравнение Спаларта-Аллмараса
+    destruction = cw1 * fw1 * (nu_tilde**2) / d_safe**2
     convection = u * nu_tilde_x + v * nu_tilde_y
-    diffusion = (1/sigma) * (nu_tilde_xx + nu_tilde_yy)
+    lin_diffusion = flux_x_x + flux_y_y
+    nonlin_diffusion = cb2 * (nu_tilde_x**2 + nu_tilde_x**2)
     production = cb1 * S * nu_tilde
-    destruction = cw1 * (nu_tilde**2) / 0.1**2  # Упрощенная диссипация
     
-    sa_equation = convection - diffusion - production + destruction
+    sa_equation = -convection + lin_diffusion + nonlin_diffusion + production - destruction
     
     # Уравнения Навье-Стокса
     continuity = u_x + v_y
-    momentum_x = u * u_x + v * u_y + p_x - nu_total * (u_xx + u_yy)
-    momentum_y = u * v_x + v * v_y + p_y - nu_total * (v_xx + v_yy)
+    momentum_x = - u * u_x - v * u_y - p_x + (nu + nu_t) * (u_xx + u_yy)
+    momentum_y = - u * v_x - v * v_y - p_y + (nu + nu_t) * (v_xx + v_yy)
     
     return [continuity, momentum_x, momentum_y, sa_equation]
 
@@ -189,7 +224,7 @@ def solve_turbulent_flow():
     print("Начало обучения...")
     losshistory, train_state = model.train(
         iterations=iterations,
-        display_every=1000
+        display_every=200
     )
     
     return model, losshistory, train_state
