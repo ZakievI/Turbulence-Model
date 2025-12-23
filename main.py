@@ -88,9 +88,19 @@ def model_Spalarta_Almarasa(x, y):
     d_safe = torch.max(d, torch.tensor(epsilon))
     fv2 = 1 - chi/(1 + chi * fv1)
     S_tilde = S + nu/(kappa * d_safe)**2 * fv2
+
+    #-----------ручное ограничение--------
+    S_tilde = torch.max(S_tilde, torch.tensor(1e-3))
+    #-------------------------------------
+
     r = nu_tilde/(S_tilde * kappa**2 * d_safe**2)
     g = r + cw2 * (r**6 - r)
     fw1 = g * ((1+cw3**6)/(g + cw3**6))**(1/6)
+    
+
+    #-----------ручное ограничение--------
+    fw1 = torch.min(fw1, torch.tensor(1e+3))
+    #-------------------------------------
 
     # Уравнение Спаларта-Аллмараса
     destruction = cw1 * fw1 * (nu_tilde**2) / d_safe**2
@@ -99,12 +109,12 @@ def model_Spalarta_Almarasa(x, y):
     nonlin_diffusion = cb2 * (nu_tilde_x**2 + nu_tilde_x**2)
     production = cb1 * S * nu_tilde
     
-    sa_equation = -convection + lin_diffusion + nonlin_diffusion + production - destruction
+    sa_equation = convection - lin_diffusion - nonlin_diffusion - production + destruction
     
     # Уравнения Навье-Стокса
     continuity = u_x + v_y
-    momentum_x = - u * u_x - v * u_y - p_x + (nu + nu_t) * (u_xx + u_yy)
-    momentum_y = - u * v_x - v * v_y - p_y + (nu + nu_t) * (v_xx + v_yy)
+    momentum_x = u * u_x + v * u_y + p_x - (nu + nu_t) * (u_xx + u_yy)
+    momentum_y = u * v_x + v * v_y + p_y - (nu + nu_t) * (v_xx + v_yy)
     
     return [continuity, momentum_x, momentum_y, sa_equation]
 
@@ -224,7 +234,7 @@ def solve_turbulent_flow():
     print("Начало обучения...")
     losshistory, train_state = model.train(
         iterations=iterations,
-        display_every=200
+        display_every=1
     )
     
     return model, losshistory, train_state
